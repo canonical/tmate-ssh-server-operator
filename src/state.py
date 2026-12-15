@@ -19,8 +19,10 @@ DEBUG_SSH_INTEGRATION_NAME = "debug-ssh"
 HAPROXY_ROUTE_TCP_INTEGRATION_NAME = "haproxy-route-tcp"
 
 TMATE_PORT = 10022
+# The haproxy-route-tcp library limits the backend port to 65525.
+HAPROXY_ROUTE_TCP_MAX_BACKEND_PORT = 65525
 
-_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HOSTNAME_LABEL_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class CharmStateBaseError(Exception):
@@ -105,11 +107,13 @@ def _is_valid_host(host: str) -> bool:
         True if the host is valid.
     """
     try:
-        ipaddress.ip_address(host)
-        return True
+        address = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    return len(host) <= 253 and all(_HOSTNAME_LABEL_RE.match(label) for label in host.split("."))
+        return len(host) <= 253 and all(
+            _HOSTNAME_LABEL_RE.fullmatch(label) for label in host.split(".")
+        )
+    # IPv6 scope IDs accept arbitrary characters, including whitespace and newlines.
+    return not (isinstance(address, ipaddress.IPv6Address) and address.scope_id)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -174,7 +178,7 @@ class Endpoint:
         for proxied_endpoint in proxied_endpoints:
             host, _, port = proxied_endpoint.rpartition(":")
             host = host.removeprefix("[").removesuffix("]")
-            if not host or not port.isdigit() or not 0 < int(port) <= 65535:
+            if not _is_valid_host(host) or not port.isdigit() or not 0 < int(port) <= 65535:
                 logger.warning("Ignoring invalid proxied endpoint %s.", proxied_endpoint)
                 continue
             endpoints.append(cls(host=host, port=int(port)))
@@ -235,12 +239,16 @@ class State:
             logger.error("Invalid juju model proxy configuration, %s", exc)
             raise BlockedError("Invalid model proxy configuration.") from exc
 
-        if charm.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME) and (
-            charm.app.planned_units() > 1
-        ):
-            raise BlockedError(
-                f"{HAPROXY_ROUTE_TCP_INTEGRATION_NAME} integration requires a single unit."
-            )
+        if charm.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME):
+            if charm.app.planned_units() > 1:
+                raise BlockedError(
+                    f"{HAPROXY_ROUTE_TCP_INTEGRATION_NAME} integration requires a single unit."
+                )
+            if config.port > HAPROXY_ROUTE_TCP_MAX_BACKEND_PORT:
+                raise BlockedError(
+                    f"{HAPROXY_ROUTE_TCP_INTEGRATION_NAME} integration requires port <= "
+                    f"{HAPROXY_ROUTE_TCP_MAX_BACKEND_PORT}."
+                )
 
         binding = charm.model.get_binding("juju-info")
         if not binding or not binding.network.bind_address:

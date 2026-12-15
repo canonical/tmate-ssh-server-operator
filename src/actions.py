@@ -10,7 +10,10 @@ import ops
 
 import tmate
 from security_log import owasp_log
-from state import CharmStateBaseError, State
+from state import CharmStateBaseError
+
+if typing.TYPE_CHECKING:
+    from charm import TmateSSHServerOperatorCharm
 
 logger = logging.getLogger(__name__)
 
@@ -18,16 +21,14 @@ logger = logging.getLogger(__name__)
 class Observer(ops.Object):
     """Tmate-ssh-server charm actions observer."""
 
-    def __init__(self, charm: ops.CharmBase, get_state: typing.Callable[[], State]):
+    def __init__(self, charm: "TmateSSHServerOperatorCharm"):
         """Initialize the observer and register actions handlers.
 
         Args:
             charm: The parent charm to attach the observer to.
-            get_state: Gathers the current charm state.
         """
         super().__init__(charm, "actions-observer")
         self.charm = charm
-        self.get_state = get_state
 
         charm.framework.observe(charm.on.get_server_config_action, self.on_get_server_config)
 
@@ -38,7 +39,7 @@ class Observer(ops.Object):
             event: The get-server-config action event.
         """
         try:
-            endpoint = self.get_state().advertised_endpoint
+            endpoint = self.charm.get_state().advertised_endpoint
         except CharmStateBaseError as exc:
             logger.error("Charm state not ready, %s.", exc)
             event.fail(f"Charm state not ready: {exc}")

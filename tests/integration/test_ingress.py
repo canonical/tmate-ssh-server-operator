@@ -22,8 +22,11 @@ async def test_haproxy_route_tcp(model: Model, tmate_ssh_server: Application, un
     act: when the tmate-ssh-server charm is integrated with haproxy over haproxy-route-tcp.
     assert: the server config advertises the haproxy address, which forwards to the SSH server.
     """
-    haproxy: Application = await model.deploy("haproxy", channel="3.2/edge")
-    certificates: Application = await model.deploy("self-signed-certificates", channel="1/edge")
+    # python-libjuju does not support the 26.04 base the haproxy 3.2 track is published on.
+    haproxy: Application = await model.deploy("haproxy", channel="2.8/edge", base="ubuntu@24.04")
+    certificates: Application = await model.deploy(
+        "self-signed-certificates", channel="1/edge", base="ubuntu@24.04"
+    )
     await model.integrate(f"{haproxy.name}:certificates", f"{certificates.name}:certificates")
     await model.integrate(
         f"{tmate_ssh_server.name}:haproxy-route-tcp", f"{haproxy.name}:haproxy-route-tcp"

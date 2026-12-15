@@ -50,9 +50,9 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
         ):
             self.framework.observe(event, self._on_event)
         self.haproxy_route_tcp = HaproxyRouteTcpRequirer(self, HAPROXY_ROUTE_TCP_INTEGRATION_NAME)
-        self.actions = actions.Observer(self, self._get_state)
+        self.actions = actions.Observer(self)
 
-    def _get_state(self) -> State:
+    def get_state(self) -> State:
         """Gather the charm inputs.
 
         Returns:
@@ -82,7 +82,7 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
 
     def _reconcile(self) -> None:
         """Gather the charm inputs and converge the unit to the desired state."""
-        state = self._get_state()
+        state = self.get_state()
         endpoint = state.advertised_endpoint
         fingerprints = self._reconcile_workload(state)
         self.unit.set_ports(state.config.port)

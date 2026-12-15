@@ -111,6 +111,28 @@ def test_haproxy_route_tcp_unit_count(haproxy_related: bool, planned_units: int,
 
 
 @pytest.mark.parametrize(
+    "haproxy_related, port, valid",
+    [
+        pytest.param(False, 65535, True, id="high port without haproxy"),
+        pytest.param(True, 65525, True, id="max backend port with haproxy"),
+        pytest.param(True, 65526, False, id="port above max backend port with haproxy"),
+    ],
+)
+def test_haproxy_route_tcp_port(haproxy_related: bool, port: int, valid: bool):
+    """
+    arrange: given a port configuration, with or without the haproxy-route-tcp integration.
+    act: when the state is initialized.
+    assert: BlockedError is raised for ports the haproxy-route-tcp library rejects.
+    """
+    mock_charm = _mock_charm(config={"port": port}, haproxy_related=haproxy_related)
+    if valid:
+        assert State.from_charm(mock_charm, [])
+    else:
+        with pytest.raises(state.BlockedError, match="65525"):
+            State.from_charm(mock_charm, [])
+
+
+@pytest.mark.parametrize(
     "proxied_endpoints, expected",
     [
         pytest.param([], None, id="no endpoints"),
@@ -124,6 +146,15 @@ def test_haproxy_route_tcp_unit_count(haproxy_related: bool, planned_units: int,
         pytest.param(["[fd00::1]:10022"], state.Endpoint("fd00::1", 10022), id="bracketed ipv6"),
         pytest.param(
             ["no-port", ":10022", "host:port", "host:0", "host:65536"], None, id="invalid"
+        ),
+        pytest.param(
+            [
+                "tmate.example.com\nExecStartPost=/bin/true:10022",
+                "tmate example.com:10022",
+                "[fe80::1%eth0\nExecStartPre=+/bin/true\n#]:10022",
+            ],
+            None,
+            id="invalid hosts",
         ),
         pytest.param(
             ["invalid", "tmate.example.com:2222"],
@@ -214,6 +245,12 @@ def test_charm_config(config: dict, expected: state.CharmConfig):
         pytest.param({"host": "tmate..example.com"}, id="host with empty label"),
         pytest.param({"host": "tmate.example.com:2222"}, id="host with port"),
         pytest.param({"host": "a" * 64}, id="host label too long"),
+        pytest.param({"host": "tmate.example.com\n-x"}, id="host with newline"),
+        pytest.param({"host": "tmate\n.example.com"}, id="host label with trailing newline"),
+        pytest.param({"host": "fe80::1%eth0"}, id="ipv6 with scope id"),
+        pytest.param(
+            {"host": "fe80::1%i\nExecStartPre=+touch marker\n#"}, id="ipv6 scope id injection"
+        ),
         pytest.param({"port": 0}, id="port too low"),
         pytest.param({"port": 65536}, id="port too high"),
         pytest.param({"port": True}, id="port not an integer"),

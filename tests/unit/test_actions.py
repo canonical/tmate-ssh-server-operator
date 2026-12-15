@@ -24,9 +24,7 @@ def test_on_get_server_config_fail(
     act: when on_get_server_config is called.
     assert: the event is failed.
     """
-    monkeypatch.setattr(
-        charm.actions, "get_state", MagicMock(side_effect=WaitingError("no address"))
-    )
+    monkeypatch.setattr(charm, "get_state", MagicMock(side_effect=WaitingError("no address")))
 
     mock_event = MagicMock(spec=ops.ActionEvent)
     charm.actions.on_get_server_config(mock_event)
@@ -114,7 +112,7 @@ def test_on_get_server_config_ingress(
     assert: the tmate configuration points to the ingress endpoint.
     """
     monkeypatch.setattr(
-        charm.actions,
+        charm,
         "get_state",
         MagicMock(return_value=StateFactory(ingress_endpoint=Endpoint("10.1.0.1", 2222))),
     )
