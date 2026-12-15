@@ -2,7 +2,7 @@
 # See LICENSE file for licensing details.
 
 options:
-  host:
+  advertised-host:
     type: string
     default: ""
     description: >-

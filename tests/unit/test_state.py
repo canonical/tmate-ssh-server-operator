@@ -184,7 +184,7 @@ def test_endpoint_from_proxied_endpoints(
         pytest.param([], {"port": 2222}, state.Endpoint("10.0.0.10", 2222), id="configured port"),
         pytest.param(
             ["10.1.0.1:10022"],
-            {"host": "tmate.example.com", "port": 2222},
+            {"advertised-host": "tmate.example.com", "port": 2222},
             state.Endpoint("tmate.example.com", 10022),
             id="configured host overrides ingress host",
         ),
@@ -212,16 +212,26 @@ def test_advertised_endpoint(
 @pytest.mark.parametrize(
     "config, expected",
     [
-        pytest.param({}, state.CharmConfig(host=None, port=state.TMATE_PORT), id="defaults"),
-        pytest.param({"host": "", "port": 10022}, state.CharmConfig(None, 10022), id="empty host"),
         pytest.param(
-            {"host": " tmate.example.com ", "port": 2222},
+            {}, state.CharmConfig(advertised_host=None, port=state.TMATE_PORT), id="defaults"
+        ),
+        pytest.param(
+            {"advertised-host": "", "port": 10022}, state.CharmConfig(None, 10022), id="empty host"
+        ),
+        pytest.param(
+            {"advertised-host": " tmate.example.com ", "port": 2222},
             state.CharmConfig("tmate.example.com", 2222),
             id="hostname",
         ),
-        pytest.param({"host": "localhost"}, state.CharmConfig("localhost"), id="single label"),
-        pytest.param({"host": "203.0.113.1"}, state.CharmConfig("203.0.113.1"), id="ipv4"),
-        pytest.param({"host": "2001:db8::1"}, state.CharmConfig("2001:db8::1"), id="ipv6"),
+        pytest.param(
+            {"advertised-host": "localhost"}, state.CharmConfig("localhost"), id="single label"
+        ),
+        pytest.param(
+            {"advertised-host": "203.0.113.1"}, state.CharmConfig("203.0.113.1"), id="ipv4"
+        ),
+        pytest.param(
+            {"advertised-host": "2001:db8::1"}, state.CharmConfig("2001:db8::1"), id="ipv6"
+        ),
     ],
 )
 def test_charm_config(config: dict, expected: state.CharmConfig):
@@ -239,17 +249,22 @@ def test_charm_config(config: dict, expected: state.CharmConfig):
 @pytest.mark.parametrize(
     "config",
     [
-        pytest.param({"host": "tmate example.com"}, id="host with space"),
-        pytest.param({"host": "tmate.example.com -x"}, id="host with argument"),
-        pytest.param({"host": "-tmate.example.com"}, id="host label starts with hyphen"),
-        pytest.param({"host": "tmate..example.com"}, id="host with empty label"),
-        pytest.param({"host": "tmate.example.com:2222"}, id="host with port"),
-        pytest.param({"host": "a" * 64}, id="host label too long"),
-        pytest.param({"host": "tmate.example.com\n-x"}, id="host with newline"),
-        pytest.param({"host": "tmate\n.example.com"}, id="host label with trailing newline"),
-        pytest.param({"host": "fe80::1%eth0"}, id="ipv6 with scope id"),
+        pytest.param({"advertised-host": "tmate example.com"}, id="host with space"),
+        pytest.param({"advertised-host": "tmate.example.com -x"}, id="host with argument"),
         pytest.param(
-            {"host": "fe80::1%i\nExecStartPre=+touch marker\n#"}, id="ipv6 scope id injection"
+            {"advertised-host": "-tmate.example.com"}, id="host label starts with hyphen"
+        ),
+        pytest.param({"advertised-host": "tmate..example.com"}, id="host with empty label"),
+        pytest.param({"advertised-host": "tmate.example.com:2222"}, id="host with port"),
+        pytest.param({"advertised-host": "a" * 64}, id="host label too long"),
+        pytest.param({"advertised-host": "tmate.example.com\n-x"}, id="host with newline"),
+        pytest.param(
+            {"advertised-host": "tmate\n.example.com"}, id="host label with trailing newline"
+        ),
+        pytest.param({"advertised-host": "fe80::1%eth0"}, id="ipv6 with scope id"),
+        pytest.param(
+            {"advertised-host": "fe80::1%i\nExecStartPre=+touch marker\n#"},
+            id="ipv6 scope id injection",
         ),
         pytest.param({"port": 0}, id="port too low"),
         pytest.param({"port": 65536}, id="port too high"),

@@ -48,7 +48,7 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
             self.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_changed,
             self.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_broken,
         ):
-            self.framework.observe(event, self._on_event)
+            self.framework.observe(event, self._reconcile)
         self.haproxy_route_tcp = HaproxyRouteTcpRequirer(self, HAPROXY_ROUTE_TCP_INTEGRATION_NAME)
         self.actions = actions.Observer(self)
 
@@ -64,7 +64,7 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
             proxied_endpoints = self.haproxy_route_tcp.get_proxied_endpoints()
         return State.from_charm(self, proxied_endpoints)
 
-    def _on_event(self, _: ops.EventBase) -> None:
+    def _reconcile(self, _: ops.EventBase) -> None:
         """Run the reconcile loop and convert aborts into the unit status.
 
         Errors the operator cannot fix by changing the configuration or the integrations, such
@@ -72,7 +72,7 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
         goes into error status and Juju retries the hook.
         """
         try:
-            self._reconcile()
+            self._converge()
         except BlockedError as exc:
             logger.error("Reconcile blocked: %s", exc.msg)
             self.unit.status = ops.BlockedStatus(exc.msg)
@@ -80,11 +80,11 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
             logger.warning("Reconcile waiting: %s", exc.msg)
             self.unit.status = ops.WaitingStatus(exc.msg)
 
-    def _reconcile(self) -> None:
+    def _converge(self) -> None:
         """Gather the charm inputs and converge the unit to the desired state."""
         state = self.get_state()
         endpoint = state.advertised_endpoint
-        fingerprints = self._reconcile_workload(state)
+        fingerprints = self._converge_workload(state)
         self.unit.set_ports(state.config.port)
         self.haproxy_route_tcp.provide_haproxy_route_tcp_requirements(
             port=state.config.port,
@@ -95,7 +95,7 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
         ssh_debug.update_relation_data(self.model, endpoint=endpoint, fingerprints=fingerprints)
         self.unit.status = ops.ActiveStatus()
 
-    def _reconcile_workload(self, state: State) -> tmate.Fingerprints:
+    def _converge_workload(self, state: State) -> tmate.Fingerprints:
         """Install the dependencies and keys, then run the workload with the desired endpoint.
 
         Args:

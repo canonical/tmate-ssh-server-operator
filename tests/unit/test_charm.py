@@ -128,7 +128,7 @@ def test_reconcile_applies_config(
         and the configured host is advertised.
     """
     harness.set_leader(True)
-    harness.update_config({"host": "tmate.example.com", "port": 2222})
+    harness.update_config({"advertised-host": "tmate.example.com", "port": 2222})
     haproxy_relation_id = harness.add_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, "haproxy")
     debug_ssh_relation_id = harness.add_relation(DEBUG_SSH_INTEGRATION_NAME, "github-runner")
     harness.begin()
@@ -234,7 +234,11 @@ def test_reconcile_ingress_removed(harness: Harness, workload: MagicMock):
     "config, message",
     [
         pytest.param({"port": 0}, "Invalid port configuration 0.", id="invalid port"),
-        pytest.param({"host": "a b"}, "Invalid host configuration 'a b'.", id="invalid host"),
+        pytest.param(
+            {"advertised-host": "a b"},
+            "Invalid advertised-host configuration 'a b'.",
+            id="invalid host",
+        ),
     ],
 )
 def test_reconcile_invalid_config(

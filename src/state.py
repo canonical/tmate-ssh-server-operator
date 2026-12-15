@@ -121,11 +121,11 @@ class CharmConfig:
     """The tmate-ssh-server charm configuration.
 
     Attributes:
-        host: The host advertised to tmate clients, overriding any discovered address.
+        advertised_host: The host advertised to tmate clients, overriding any discovered address.
         port: The port tmate-ssh-server listens on.
     """
 
-    host: typing.Optional[str] = None
+    advertised_host: typing.Optional[str] = None
     port: int = TMATE_PORT
 
     @classmethod
@@ -141,13 +141,13 @@ class CharmConfig:
         Raises:
             BlockedError: if a configuration value is invalid.
         """
-        host = str(charm.config.get("host") or "").strip() or None
-        if host is not None and not _is_valid_host(host):
-            raise BlockedError(f"Invalid host configuration {host!r}.")
+        advertised_host = str(charm.config.get("advertised-host") or "").strip() or None
+        if advertised_host is not None and not _is_valid_host(advertised_host):
+            raise BlockedError(f"Invalid advertised-host configuration {advertised_host!r}.")
         port = charm.config.get("port", TMATE_PORT)
         if not isinstance(port, int) or isinstance(port, bool) or not 0 < port <= 65535:
             raise BlockedError(f"Invalid port configuration {port!r}.")
-        return cls(host=host, port=port)
+        return cls(advertised_host=advertised_host, port=port)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -214,7 +214,7 @@ class State:
             host, port = self.ingress_endpoint.host, self.ingress_endpoint.port
         else:
             host, port = str(self.ip_addr), self.config.port
-        return Endpoint(host=self.config.host or host, port=port)
+        return Endpoint(host=self.config.advertised_host or host, port=port)
 
     @classmethod
     def from_charm(cls, charm: ops.CharmBase, proxied_endpoints: typing.Sequence[str]) -> "State":

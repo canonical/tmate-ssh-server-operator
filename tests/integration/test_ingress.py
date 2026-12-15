@@ -62,7 +62,7 @@ async def test_haproxy_route_tcp_config(model: Model, tmate_ssh_server: Applicat
     port = 2222
     haproxy: Application = model.applications["haproxy"]
 
-    await tmate_ssh_server.set_config({"host": host, "port": str(port)})
+    await tmate_ssh_server.set_config({"advertised-host": host, "port": str(port)})
     await model.wait_for_idle(
         apps=[tmate_ssh_server.name, haproxy.name],
         status="active",
