@@ -3,398 +3,341 @@
 
 """tmate-ssh-server charm unit tests."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import ops
 import pytest
+from ops.testing import Harness
 
 import tmate
 from charm import TmateSSHServerOperatorCharm
-from state import State
+from state import DEBUG_SSH_INTEGRATION_NAME, HAPROXY_ROUTE_TCP_INTEGRATION_NAME
 
 # Need access to protected functions for testing
 # pylint: disable=protected-access
 
 
-def test__on_install_dependencies_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
+@pytest.fixture(name="workload")
+def workload_fixture(monkeypatch: pytest.MonkeyPatch, fingerprints: tmate.Fingerprints):
+    """Mock the tmate workload functions on a single parent mock."""
+    workload_mock = MagicMock()
+    workload_mock.ensure_keys.return_value = fingerprints
+    workload_mock.ensure_daemon_running.return_value = tmate.DaemonChange.NONE
+    for name in (
+        "install_dependencies",
+        "ensure_keys",
+        "ensure_daemon_running",
+        "remove_stopped_containers",
+    ):
+        monkeypatch.setattr(tmate, name, getattr(workload_mock, name))
+    return workload_mock
+
+
+@pytest.mark.parametrize(
+    "event_name",
+    ["install", "start", "upgrade_charm", "update_status", "config_changed", "leader_elected"],
+)
+def test_reconcile(
+    harness: Harness, workload: MagicMock, fingerprints: tmate.Fingerprints, event_name: str
 ):
     """
-    arrange: given mocked tmate install_dependencies function that raises an exception.
-    act: when _on_install is called.
-    assert: exceptions are re-raised.
+    arrange: given a unit with an address and a debug-ssh integration.
+    act: when a charm event is emitted.
+    assert: the workload is set up with the unit address, the port is opened, the debug-ssh
+        integration data is published and the unit is active.
     """
-    mock_install_deps = MagicMock(
-        spec=tmate.install_dependencies, side_effect=[tmate.DependencySetupError]
+    debug_ssh_relation_id = harness.add_relation(DEBUG_SSH_INTEGRATION_NAME, "github-runner")
+    harness.begin()
+
+    getattr(harness.charm.on, event_name).emit()
+
+    workload.install_dependencies.assert_called_once_with(None)
+    workload.ensure_keys.assert_called_once()
+    workload.ensure_daemon_running.assert_called_once_with(
+        address="10.0.0.10", port=tmate.PORT, advertised_port=tmate.PORT
     )
-    monkeypatch.setattr(tmate, "install_dependencies", mock_install_deps)
+    workload.remove_stopped_containers.assert_not_called()
+    assert harness.charm.unit.opened_ports() == {ops.Port(protocol="tcp", port=tmate.PORT)}
+    assert harness.get_relation_data(debug_ssh_relation_id, harness.charm.unit.name) == {
+        "host": "10.0.0.10",
+        "port": str(tmate.PORT),
+        "rsa_fingerprint": fingerprints.rsa,
+        "ed25519_fingerprint": fingerprints.ed25519,
+    }
+    assert harness.charm.unit.status == ops.ActiveStatus()
 
-    with pytest.raises(tmate.DependencySetupError):
-        charm._on_install(MagicMock(spec=ops.InstallEvent))
 
-
-def test__on_install_keys_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
+def test_reconcile_debug_ssh_relation_joined(harness: Harness, workload: MagicMock):
     """
-    arrange: given mocked tmate instakk_keys function that raises an exception.
-    act: when _on_install is called.
-    assert: exceptions are re-raised.
-    """
-    mock_install_deps = MagicMock(spec=tmate.install_dependencies)
-    monkeypatch.setattr(tmate, "install_dependencies", mock_install_deps)
-    mock_install_deps = MagicMock(spec=tmate.install_keys, side_effect=[tmate.KeyInstallError])
-    monkeypatch.setattr(tmate, "install_keys", mock_install_deps)
-
-    with pytest.raises(tmate.KeyInstallError):
-        charm._on_install(MagicMock(spec=ops.InstallEvent))
-
-
-def test__on_install_daemon_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given mocked tmate ensure_daemon_running function that raises an exception.
-    act: when _on_install is called.
-    assert: exceptions are re-raised.
-    """
-    mock_install_deps = MagicMock(spec=tmate.install_dependencies)
-    monkeypatch.setattr(tmate, "install_dependencies", mock_install_deps)
-    mock_install_keys = MagicMock(spec=tmate.install_keys)
-    monkeypatch.setattr(tmate, "install_keys", mock_install_keys)
-    mock_install_deps = MagicMock(
-        spec=tmate.ensure_daemon_running, side_effect=[tmate.DaemonError]
-    )
-    monkeypatch.setattr(tmate, "ensure_daemon_running", mock_install_deps)
-
-    with pytest.raises(tmate.DaemonError):
-        charm._on_install(MagicMock(spec=ops.InstallEvent))
-
-
-def test__on_install_defer(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched state.ip_addr that does not yet have a value.
-    act: when _on_install is called.
-    assert: the event is deferred.
-    """
-    mock_install_deps = MagicMock(spec=tmate.install_dependencies)
-    monkeypatch.setattr(tmate, "install_dependencies", mock_install_deps)
-    mock_state = MagicMock(spec=State)
-    mock_state.ip_addr = None
-    monkeypatch.setattr(charm, "state", mock_state)
-
-    mock_event = MagicMock(spec=ops.InstallEvent)
-    charm._on_install(mock_event)
-
-    mock_event.defer.assert_called_once()
-
-
-def test__on_install_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched tmate.get_fingerprints that raises an error.
-    act: when _on_install is called.
-    assert: the charm raises an error.
-    """
-    mock_install_deps = MagicMock(spec=tmate.install_dependencies)
-    monkeypatch.setattr(tmate, "install_dependencies", mock_install_deps)
-    monkeypatch.setattr(tmate, "install_keys", MagicMock())
-    monkeypatch.setattr(tmate, "ensure_daemon_running", MagicMock())
-    monkeypatch.setattr(
-        tmate, "get_fingerprints", MagicMock(side_effect=[tmate.IncompleteInitError])
-    )
-
-    mock_event = MagicMock(spec=ops.InstallEvent)
-    with pytest.raises(tmate.IncompleteInitError):
-        charm._on_install(mock_event)
-
-
-def test__on_install(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched tmate installation function calls.
-    act: when _on_install is called.
-    assert: the unit is in active status and tmate ssh server port is opened.
-    """
-    monkeypatch.setattr(tmate, "install_dependencies", MagicMock(spec=tmate.install_dependencies))
-    monkeypatch.setattr(tmate, "install_keys", MagicMock(spec=tmate.install_keys))
-    monkeypatch.setattr(
-        tmate, "ensure_daemon_running", MagicMock(spec=tmate.ensure_daemon_running)
-    )
-    monkeypatch.setattr(tmate, "get_fingerprints", MagicMock(spec=tmate.get_fingerprints))
-
-    mock_event = MagicMock(spec=ops.InstallEvent)
-    charm._on_install(mock_event)
-
-    assert ops.Port(protocol="tcp", port=tmate.PORT) in charm.unit.opened_ports()
-    assert charm.unit.status.name == "active"
-
-
-def test__on_update_status_ip_not_assigned(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched state.ip_addr that does not yet have a value.
-    act: when _on_update_status is called.
-    assert: the charm returns and calls no other functions.
-    """
-    status_mock = MagicMock(return_value=tmate.DaemonStatus(running=True, status=""))
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    remove_stopped_containers_mock = MagicMock(spec=tmate.remove_stopped_containers)
-    monkeypatch.setattr(tmate, "status", status_mock)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-    monkeypatch.setattr(tmate, "remove_stopped_containers", remove_stopped_containers_mock)
-
-    mock_state = MagicMock(spec=State)
-    mock_state.ip_addr = None
-    monkeypatch.setattr(charm, "state", mock_state)
-
-    mock_event = MagicMock(spec=ops.UpdateStatusEvent)
-    charm._on_update_status(mock_event)
-
-    status_mock.assert_not_called()
-    ensure_daemon_running_mock.assert_not_called()
-    remove_stopped_containers_mock.assert_not_called()
-
-
-def test__on_update_status_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given multiple scenarios.
-      1. a monkeypatched tmate.status that raises an error.
-      2. a monkeypatched tmate.status that returns False for running and
-       ensure_daemon_running that raises an error.
-    act: when _on_update_status is called.
-    assert: the errors are not caught
-    """
-    # 1. tmate.status raises an error
-    status_mock = MagicMock(side_effect=tmate.DaemonError)
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    monkeypatch.setattr(tmate, "status", status_mock)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-
-    with pytest.raises(tmate.DaemonError):
-        charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
-
-    # 2. tmate.is_running returns False for running and ensure_daemon_running raises an error
-    status_mock.side_effect = [tmate.DaemonStatus(running=False, status="")]
-    ensure_daemon_running_mock.side_effect = tmate.DaemonError
-
-    with pytest.raises(tmate.DaemonError):
-        charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
-
-
-def test__on_update_status_remove_stopped_containers_error(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-    caplog: pytest.LogCaptureFixture,
-):
-    """
-    arrange: given a monkeypatched tmate.remove_stopped_containers that raises an exception.
-    act: when _on_update_status is called.
-    assert: the exception is caught and logged and re-raised.
-    """
-    monkeypatch.setattr(
-        tmate, "status", MagicMock(return_value=tmate.DaemonStatus(running=False, status=""))
-    )
-    monkeypatch.setattr(
-        tmate, "ensure_daemon_running", MagicMock(spec=tmate.ensure_daemon_running)
-    )
-    monkeypatch.setattr(
-        tmate, "remove_stopped_containers", MagicMock(side_effect=tmate.DockerError)
-    )
-
-    with pytest.raises(tmate.DockerError):
-        charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
-
-    assert "Failed to remove stopped containers." in caplog.text
-
-
-def test__on_update_status_restart_daemon(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched tmate.status which returns False for running.
-    act: when _on_update_status is called.
-    assert: status is set to active, tmate ssh server is restarted and
-        stopped docker containers are removed.
-    """
-    status_mock = MagicMock(return_value=tmate.DaemonStatus(running=False, status=""))
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    remove_stopped_containers_mock = MagicMock(spec=tmate.remove_stopped_containers)
-    monkeypatch.setattr(tmate, "status", status_mock)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-    monkeypatch.setattr(tmate, "remove_stopped_containers", remove_stopped_containers_mock)
-
-    charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
-
-    ensure_daemon_running_mock.assert_called_once_with(address=str(charm.state.ip_addr))
-    remove_stopped_containers_mock.assert_called_once()
-    assert charm.unit.status.name == "active"
-
-
-def test__on_update_status_everything_ok(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
-):
-    """
-    arrange: given a monkeypatched tmate.is_running which returns True.
-    act: when _on_update_status is called.
-    assert: status is set to active, tmate ssh server is not restarted and
-        stopped docker containers are not removed.
-    """
-    status_mock = MagicMock(return_value=tmate.DaemonStatus(running=True, status=""))
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    remove_stopped_containers_mock = MagicMock(spec=tmate.remove_stopped_containers)
-    monkeypatch.setattr(tmate, "status", status_mock)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-    monkeypatch.setattr(tmate, "remove_stopped_containers", remove_stopped_containers_mock)
-
-    charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
-
-    ensure_daemon_running_mock.assert_not_called()
-    remove_stopped_containers_mock.assert_not_called()
-    assert charm.unit.status.name == "active"
-
-
-def test__on_upgrade_charm(monkeypatch: pytest.MonkeyPatch, harness):
-    """
-    arrange: given an installed charm with existing keys and a mocked workload.
-    act: when the upgrade-charm event is emitted.
-    assert: the workload restarts without regenerating keys or reinstalling packages.
+    arrange: given a running charm.
+    act: when a debug-ssh integration is joined.
+    assert: the connection details are published to the new integration.
     """
     harness.begin()
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    install_keys_mock = MagicMock(spec=tmate.install_keys)
-    install_dependencies_mock = MagicMock(spec=tmate.install_dependencies)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-    monkeypatch.setattr(tmate, "install_keys", install_keys_mock)
-    monkeypatch.setattr(tmate, "install_dependencies", install_dependencies_mock)
 
-    remove_stopped_containers_mock = MagicMock(spec=tmate.remove_stopped_containers)
-    monkeypatch.setattr(tmate, "remove_stopped_containers", remove_stopped_containers_mock)
+    relation_id = harness.add_relation(
+        DEBUG_SSH_INTEGRATION_NAME, "github-runner", unit_data={"foo": "bar"}
+    )
 
-    harness.charm.on.upgrade_charm.emit()
-
-    ensure_daemon_running_mock.assert_called_once_with(address="10.0.0.10")
-    install_keys_mock.assert_not_called()
-    install_dependencies_mock.assert_not_called()
-    assert harness.charm.unit.status.name == "active"
-    remove_stopped_containers_mock.assert_not_called()
+    workload.ensure_daemon_running.assert_called()
+    assert harness.get_relation_data(relation_id, harness.charm.unit.name)["host"] == "10.0.0.10"
 
 
-def test__on_upgrade_charm_no_address(monkeypatch: pytest.MonkeyPatch, charm):
-    """
-    arrange: given a unit without an assigned address.
-    act: when upgrade-charm is handled.
-    assert: the event is not deferred and the workload is not restarted.
-    """
-    monkeypatch.setattr(charm, "state", MagicMock(spec=State, ip_addr=None))
-    ensure_daemon_running_mock = MagicMock(spec=tmate.ensure_daemon_running)
-    monkeypatch.setattr(tmate, "ensure_daemon_running", ensure_daemon_running_mock)
-    event = MagicMock(spec=ops.UpgradeCharmEvent)
-
-    charm._on_upgrade_charm(event)
-
-    event.defer.assert_not_called()
-    ensure_daemon_running_mock.assert_not_called()
-
-
-def test__on_upgrade_charm_error(monkeypatch: pytest.MonkeyPatch, charm):
-    """
-    arrange: given a workload that cannot restart.
-    act: when upgrade-charm is handled.
-    assert: the failure propagates and the unit does not become active.
-    """
-    monkeypatch.setattr(tmate, "ensure_daemon_running", MagicMock(side_effect=tmate.DaemonError))
-
-    with pytest.raises(tmate.DaemonError):
-        charm._on_upgrade_charm(MagicMock(spec=ops.UpgradeCharmEvent))
-
-    assert charm.unit.status.name == "maintenance"
-
-
-def test__on_install_emits_sys_startup(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
+@pytest.mark.parametrize(
+    "change, startup_logged, restart_logged",
+    [
+        pytest.param(tmate.DaemonChange.NONE, False, False, id="unchanged"),
+        pytest.param(tmate.DaemonChange.STARTED, True, False, id="started"),
+        pytest.param(tmate.DaemonChange.RECONFIGURED, False, False, id="reconfigured"),
+        pytest.param(tmate.DaemonChange.RECOVERED, False, True, id="recovered"),
+    ],
+)
+def test_reconcile_daemon_change(
+    harness: Harness,
+    workload: MagicMock,
+    change: tmate.DaemonChange,
+    startup_logged: bool,
+    restart_logged: bool,
 ):
     """
-    arrange: given a monkeypatched successful tmate installation and a patched owasp_log.
-    act: when _on_install completes and the daemon is brought up.
-    assert: a single sys_startup security event is emitted for audit of the startup.
+    arrange: given a workload change applied by ensure_daemon_running.
+    act: when the charm reconciles.
+    assert: the matching security event is emitted, and stopped containers are removed after a
+        recovery.
     """
-    monkeypatch.setattr(tmate, "install_dependencies", MagicMock(spec=tmate.install_dependencies))
-    monkeypatch.setattr(tmate, "install_keys", MagicMock(spec=tmate.install_keys))
-    monkeypatch.setattr(
-        tmate, "ensure_daemon_running", MagicMock(spec=tmate.ensure_daemon_running)
-    )
-    monkeypatch.setattr(tmate, "get_fingerprints", MagicMock(spec=tmate.get_fingerprints))
+    workload.ensure_daemon_running.return_value = change
+    harness.begin()
 
     with patch("charm.owasp_log") as mock_log:
-        charm._on_install(MagicMock(spec=ops.InstallEvent))
+        harness.charm.on.update_status.emit()
 
-    mock_log.sys_startup.assert_called_once()
+    assert mock_log.sys_startup.called == startup_logged
+    assert mock_log.sys_restart.called == restart_logged
+    assert workload.remove_stopped_containers.called == restart_logged
+    assert harness.charm.unit.status == ops.ActiveStatus()
 
 
-def test__on_update_status_restart_emits_sys_restart(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
+def test_reconcile_applies_config(
+    harness: Harness, workload: MagicMock, fingerprints: tmate.Fingerprints
 ):
     """
-    arrange: given a daemon reported as not running and a patched owasp_log.
-    act: when _on_update_status self-heals by restarting the daemon.
-    assert: a single sys_restart security event is emitted for audit of the restart.
+    arrange: given host, port, haproxy-route-tcp and debug-ssh integrations.
+    act: when the configuration changes.
+    assert: tmate listens on the port, which is opened and requested from haproxy without TLS,
+        and the configured host is advertised.
     """
-    monkeypatch.setattr(
-        tmate, "status", MagicMock(return_value=tmate.DaemonStatus(running=False, status=""))
+    harness.set_leader(True)
+    harness.update_config({"host": "tmate.example.com", "port": 2222})
+    haproxy_relation_id = harness.add_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, "haproxy")
+    debug_ssh_relation_id = harness.add_relation(DEBUG_SSH_INTEGRATION_NAME, "github-runner")
+    harness.begin()
+
+    harness.charm.on.config_changed.emit()
+
+    workload.ensure_daemon_running.assert_called_once_with(
+        address="tmate.example.com", port=2222, advertised_port=2222
     )
-    monkeypatch.setattr(
-        tmate, "ensure_daemon_running", MagicMock(spec=tmate.ensure_daemon_running)
-    )
-    monkeypatch.setattr(
-        tmate, "remove_stopped_containers", MagicMock(spec=tmate.remove_stopped_containers)
-    )
+    assert harness.charm.unit.opened_ports() == {ops.Port(protocol="tcp", port=2222)}
+    app_data = harness.get_relation_data(haproxy_relation_id, harness.charm.app.name)
+    assert json.loads(app_data["port"]) == 2222
+    assert json.loads(app_data["backend_port"]) == 2222
+    assert json.loads(app_data["enforce_tls"]) is False
+    assert json.loads(app_data["tls_terminate"]) is False
+    unit_data = harness.get_relation_data(haproxy_relation_id, harness.charm.unit.name)
+    assert json.loads(unit_data["address"]) == "10.0.0.10"
+    assert harness.get_relation_data(debug_ssh_relation_id, harness.charm.unit.name) == {
+        "host": "tmate.example.com",
+        "port": "2222",
+        "rsa_fingerprint": fingerprints.rsa,
+        "ed25519_fingerprint": fingerprints.ed25519,
+    }
 
-    with patch("charm.owasp_log") as mock_log:
-        charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
 
-    mock_log.sys_restart.assert_called_once()
+def test_reconcile_haproxy_route_tcp_created(harness: Harness, workload: MagicMock):
+    """
+    arrange: given a leader unit with a haproxy-route-tcp integration.
+    act: when the integration is created.
+    assert: the requirements are published before the library handles the event, so it does
+        not warn about a missing port.
+    """
+    harness.set_leader(True)
+    relation_id = harness.add_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, "haproxy")
+    harness.begin()
+    relation = harness.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, relation_id)
+
+    with patch("charms.haproxy.v2.haproxy_route_tcp.logger") as lib_logger:
+        harness.charm.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_created.emit(relation)
+
+    lib_logger.warning.assert_not_called()
+    app_data = harness.get_relation_data(relation_id, harness.charm.app.name)
+    assert json.loads(app_data["port"]) == tmate.PORT
+    workload.ensure_daemon_running.assert_called_once()
 
 
-def test__on_update_status_running_emits_no_sys_restart(
-    monkeypatch: pytest.MonkeyPatch,
-    charm: TmateSSHServerOperatorCharm,
+def test_reconcile_ingress_endpoint(
+    harness: Harness, workload: MagicMock, fingerprints: tmate.Fingerprints
 ):
     """
-    arrange: given a daemon reported as running and a patched owasp_log.
-    act: when _on_update_status finds nothing to heal.
-    assert: no sys_restart security event is emitted, so a healthy poll stays silent.
+    arrange: given haproxy-route-tcp and debug-ssh integrations, with published endpoints.
+    act: when the haproxy-route-tcp integration changes.
+    assert: the workload and the debug-ssh integration advertise the haproxy endpoint.
     """
-    monkeypatch.setattr(
-        tmate, "status", MagicMock(return_value=tmate.DaemonStatus(running=True, status=""))
+    relation_id = harness.add_relation(
+        HAPROXY_ROUTE_TCP_INTEGRATION_NAME,
+        "haproxy",
+        app_data={"endpoints": json.dumps(["10.1.0.2:10022", "10.1.0.1:10022"])},
     )
-    monkeypatch.setattr(
-        tmate, "ensure_daemon_running", MagicMock(spec=tmate.ensure_daemon_running)
-    )
-    monkeypatch.setattr(
-        tmate, "remove_stopped_containers", MagicMock(spec=tmate.remove_stopped_containers)
+    debug_ssh_relation_id = harness.add_relation(DEBUG_SSH_INTEGRATION_NAME, "github-runner")
+    harness.begin()
+    relation = harness.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, relation_id)
+    assert relation
+
+    harness.charm.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_changed.emit(
+        relation, app=relation.app
     )
 
-    with patch("charm.owasp_log") as mock_log:
-        charm._on_update_status(MagicMock(spec=ops.UpdateStatusEvent))
+    workload.ensure_daemon_running.assert_called_once_with(
+        address="10.1.0.1", port=tmate.PORT, advertised_port=tmate.PORT
+    )
+    assert harness.get_relation_data(debug_ssh_relation_id, harness.charm.unit.name) == {
+        "host": "10.1.0.1",
+        "port": str(tmate.PORT),
+        "rsa_fingerprint": fingerprints.rsa,
+        "ed25519_fingerprint": fingerprints.ed25519,
+    }
+    assert harness.charm.unit.status == ops.ActiveStatus()
 
-    mock_log.sys_restart.assert_not_called()
+
+def test_reconcile_ingress_removed(harness: Harness, workload: MagicMock):
+    """
+    arrange: given a haproxy-route-tcp integration with published endpoints.
+    act: when the integration is removed.
+    assert: the workload advertises the unit address again.
+    """
+    relation_id = harness.add_relation(
+        HAPROXY_ROUTE_TCP_INTEGRATION_NAME,
+        "haproxy",
+        app_data={"endpoints": json.dumps(["10.1.0.1:10022"])},
+    )
+    harness.begin()
+
+    harness.remove_relation(relation_id)
+
+    workload.ensure_daemon_running.assert_called_with(
+        address="10.0.0.10", port=tmate.PORT, advertised_port=tmate.PORT
+    )
+    assert harness.charm.unit.status == ops.ActiveStatus()
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        pytest.param({"port": 0}, "Invalid port configuration 0.", id="invalid port"),
+        pytest.param({"host": "a b"}, "Invalid host configuration 'a b'.", id="invalid host"),
+    ],
+)
+def test_reconcile_invalid_config(
+    harness: Harness, workload: MagicMock, config: dict, message: str
+):
+    """
+    arrange: given an invalid charm configuration.
+    act: when the charm reconciles.
+    assert: the reconcile loop is aborted and the unit is blocked.
+    """
+    harness.update_config(config)
+    harness.begin()
+
+    harness.charm.on.config_changed.emit()
+
+    workload.install_dependencies.assert_not_called()
+    workload.ensure_daemon_running.assert_not_called()
+    assert harness.charm.unit.status == ops.BlockedStatus(message)
+
+
+def test_reconcile_invalid_proxy_config(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, workload: MagicMock
+):
+    """
+    arrange: given an invalid juju model proxy configuration.
+    act: when the charm reconciles.
+    assert: the reconcile loop is aborted and the unit is blocked.
+    """
+    monkeypatch.setenv("JUJU_CHARM_HTTP_PROXY", "INVALID_URL")
+    harness.begin()
+
+    harness.charm.on.install.emit()
+
+    workload.install_dependencies.assert_not_called()
+    assert harness.charm.unit.status == ops.BlockedStatus("Invalid model proxy configuration.")
+
+
+def test_reconcile_haproxy_route_tcp_multiple_units(harness: Harness, workload: MagicMock):
+    """
+    arrange: given an application with multiple units and a haproxy-route-tcp integration.
+    act: when the charm reconciles.
+    assert: the reconcile loop is aborted and the unit is blocked.
+    """
+    harness.set_planned_units(2)
+    harness.add_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME, "haproxy")
+    harness.begin()
+
+    harness.charm.on.update_status.emit()
+
+    workload.ensure_daemon_running.assert_not_called()
+    assert harness.charm.unit.status == ops.BlockedStatus(
+        f"{HAPROXY_ROUTE_TCP_INTEGRATION_NAME} integration requires a single unit."
+    )
+
+
+def test_reconcile_no_address(workload: MagicMock):
+    """
+    arrange: given a unit without an address.
+    act: when the charm is installed.
+    assert: the reconcile loop is aborted and the unit is waiting.
+    """
+    harness = Harness(TmateSSHServerOperatorCharm)
+    harness.begin()
+    with patch.object(harness.model, "get_binding", return_value=None):
+        harness.charm.on.install.emit()
+
+    workload.install_dependencies.assert_not_called()
+    assert harness.charm.unit.status == ops.WaitingStatus("Waiting for unit address.")
+    harness.cleanup()
+
+
+@pytest.mark.parametrize(
+    "function_name, exception",
+    [
+        pytest.param("install_dependencies", tmate.DependencySetupError, id="dependencies"),
+        pytest.param("ensure_keys", tmate.KeyInstallError, id="keys"),
+        pytest.param("ensure_daemon_running", tmate.DaemonError, id="daemon"),
+    ],
+)
+def test_reconcile_workload_error(
+    harness: Harness, workload: MagicMock, function_name: str, exception: type[Exception]
+):
+    """
+    arrange: given a workload step that fails.
+    act: when the charm reconciles.
+    assert: the error is raised so that the unit goes into error status and Juju retries.
+    """
+    getattr(workload, function_name).side_effect = exception
+    harness.begin()
+
+    with pytest.raises(exception):
+        harness.charm.on.install.emit()
+
+
+def test_reconcile_remove_stopped_containers_error(harness: Harness, workload: MagicMock):
+    """
+    arrange: given a recovered workload whose stopped containers cannot be removed.
+    act: when the charm reconciles.
+    assert: the error is raised so that the unit goes into error status and Juju retries.
+    """
+    workload.ensure_daemon_running.return_value = tmate.DaemonChange.RECOVERED
+    workload.remove_stopped_containers.side_effect = tmate.DockerError
+    harness.begin()
+
+    with pytest.raises(tmate.DockerError):
+        harness.charm.on.update_status.emit()

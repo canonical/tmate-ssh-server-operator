@@ -10,6 +10,7 @@ import pytest
 
 import tmate
 from charm import TmateSSHServerOperatorCharm
+from state import Endpoint, WaitingError
 
 from .factories import StateFactory
 
@@ -19,12 +20,13 @@ def test_on_get_server_config_fail(
     charm: TmateSSHServerOperatorCharm,
 ):
     """
-    arrange: given a monkeypatched state.ip_addr that does not yet have a value.
+    arrange: given a unit without an address.
     act: when on_get_server_config is called.
     assert: the event is failed.
     """
-    mock_state = StateFactory(ip_addr=None)
-    monkeypatch.setattr(charm.actions, "state", mock_state)
+    monkeypatch.setattr(
+        charm.actions, "get_state", MagicMock(side_effect=WaitingError("no address"))
+    )
 
     mock_event = MagicMock(spec=ops.ActionEvent)
     charm.actions.on_get_server_config(mock_event)
@@ -100,3 +102,25 @@ def test_on_get_server_config_emits_authz_admin(
             "disclosed via Juju action"
         ),
     )
+
+
+def test_on_get_server_config_ingress(
+    monkeypatch: pytest.MonkeyPatch,
+    charm: TmateSSHServerOperatorCharm,
+):
+    """
+    arrange: given a state with an endpoint exposed over haproxy-route-tcp.
+    act: when on_get_server_config is called.
+    assert: the tmate configuration points to the ingress endpoint.
+    """
+    monkeypatch.setattr(
+        charm.actions,
+        "get_state",
+        MagicMock(return_value=StateFactory(ingress_endpoint=Endpoint("10.1.0.1", 2222))),
+    )
+    generate_tmate_conf_mock = MagicMock(spec=tmate.generate_tmate_conf, return_value="conf")
+    monkeypatch.setattr(tmate, "generate_tmate_conf", generate_tmate_conf_mock)
+
+    charm.actions.on_get_server_config(MagicMock(spec=ops.ActionEvent))
+
+    generate_tmate_conf_mock.assert_called_once_with(host="10.1.0.1", port=2222)

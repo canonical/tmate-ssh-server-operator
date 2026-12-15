@@ -5,6 +5,7 @@
 
 import base64
 import dataclasses
+import enum
 import hashlib
 import ipaddress
 import logging
@@ -47,10 +48,7 @@ IMAGE = f"{IMAGE_REPOSITORY}:1.1"
 USER = "ubuntu"
 GROUP = "ubuntu"
 
-PORT = 10022
-
-# systemd exit codes: https://refspecs.linuxbase.org/LSB_3.0.0/LSB-PDA/LSB-PDA/iniscrptact.html
-SYSTEMD_UNIT_NOT_RUNNING_CODE = 3
+PORT = state.TMATE_PORT
 
 logger = logging.getLogger(__name__)
 
@@ -79,17 +77,36 @@ class DockerError(Exception):
     """Represents an error using a docker command."""
 
 
-@dataclasses.dataclass
-class DaemonStatus:
-    """The status of the tmate-ssh-server daemon.
+class DaemonChange(enum.Enum):
+    """The change applied to the tmate-ssh-server workload.
 
     Attributes:
-        running: True if the daemon is running, False otherwise.
-        status: The status string of the daemon process.
+        NONE: The running workload was kept.
+        STARTED: The workload was started for the first time.
+        RECONFIGURED: The workload was restarted to apply a changed service unit.
+        RECOVERED: The workload was restarted because it was not running.
     """
 
-    running: bool
-    status: str
+    NONE = "none"
+    STARTED = "started"
+    RECONFIGURED = "reconfigured"
+    RECOVERED = "recovered"
+
+
+def _is_package_installed(package: str) -> bool:
+    """Check whether an apt package is installed.
+
+    Args:
+        package: The apt package name.
+
+    Returns:
+        True if the package is installed.
+    """
+    try:
+        apt.DebianPackage.from_installed_package(package)
+    except apt.PackageNotFoundError:
+        return False
+    return True
 
 
 def _setup_docker(proxy_config: typing.Optional[state.ProxyConfig] = None) -> None:
@@ -112,21 +129,25 @@ def _setup_docker(proxy_config: typing.Optional[state.ProxyConfig] = None) -> No
             HTTPS_PROXY=proxy_config.https_proxy,
             NO_PROXY=proxy_config.no_proxy,
         )
-        DOCKER_DAEMON_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        DOCKER_DAEMON_CONFIG_PATH.touch(exist_ok=True)
-        DOCKER_DAEMON_CONFIG_PATH.write_text(daemon_config, encoding="utf-8")
+        if (
+            not DOCKER_DAEMON_CONFIG_PATH.exists()
+            or DOCKER_DAEMON_CONFIG_PATH.read_text(encoding="utf-8") != daemon_config
+        ):
+            DOCKER_DAEMON_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            DOCKER_DAEMON_CONFIG_PATH.write_text(daemon_config, encoding="utf-8")
 
-    try:
-        apt.add_package("docker.io", update_cache=True)
-    except (apt.PackageNotFoundError, apt.PackageError) as exc:
-        logger.error("Failed to add docker package, %s.", exc)
-        raise
+    if not _is_package_installed("docker.io"):
+        try:
+            apt.add_package("docker.io", update_cache=True)
+        except (apt.PackageNotFoundError, apt.PackageError) as exc:
+            logger.error("Failed to add docker package, %s.", exc)
+            raise
     passwd.add_group("docker")
     passwd.add_user_to_group(USER, "docker")
 
 
 def install_dependencies(proxy_config: typing.Optional[state.ProxyConfig] = None) -> None:
-    """Install dependenciese required to start tmate-ssh-server container.
+    """Install dependencies required to start tmate-ssh-server container, if missing.
 
     Args:
         proxy_config: The proxy configuration to enable for dockerd.
@@ -136,7 +157,8 @@ def install_dependencies(proxy_config: typing.Optional[state.ProxyConfig] = None
             dependencies.
     """
     try:
-        apt.add_package(APT_DEPENDENCIES, update_cache=True)
+        if missing := [pkg for pkg in APT_DEPENDENCIES if not _is_package_installed(pkg)]:
+            apt.add_package(missing, update_cache=True)
         _setup_docker(proxy_config=proxy_config)
     except (apt.PackageNotFoundError, apt.PackageError) as exc:
         raise DependencySetupError("Failed to install apt packages.") from exc
@@ -165,6 +187,25 @@ def install_keys(host_ip: typing.Union[ipaddress.IPv4Address, ipaddress.IPv6Addr
         subprocess.check_call([str(CREATE_KEYS_SCRIPT_PATH)])  # nosec
     except subprocess.CalledProcessError as exc:
         raise KeyInstallError from exc
+
+
+def ensure_keys(
+    host_ip: typing.Union[ipaddress.IPv4Address, ipaddress.IPv6Address, str],
+) -> "Fingerprints":
+    """Generate the SSH host keys if missing.
+
+    Args:
+        host_ip: The charm host's public IP address.
+
+    Returns:
+        The SSH host key fingerprints.
+    """
+    try:
+        return get_fingerprints()
+    except IncompleteInitError:
+        logger.info("SSH host keys missing, generating keys.")
+    install_keys(host_ip=host_ip)
+    return get_fingerprints()
 
 
 def _wait_for(
@@ -214,34 +255,22 @@ def check_docker_container(name: str) -> bool:
         ) from exc
 
 
-def status() -> DaemonStatus:
-    """Check the status of the tmate-ssh-server service.
-
-    Returns:
-        The status of the tmate-ssh-server daemon.
-
-    Raises:
-        DaemonError: if there was an error checking the status of tmate-ssh-server.
-    """
-    try:
-        # Input to subprocess.check_output is trusted, as it is not user input.
-        status_str = subprocess.check_output(["systemctl", "status", TMATE_SERVICE_NAME])  # nosec
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode == SYSTEMD_UNIT_NOT_RUNNING_CODE:
-            return DaemonStatus(running=False, status=exc.stdout.decode("utf-8"))
-        raise DaemonError("Failed to check tmate-ssh-server status.") from exc
-
-    return DaemonStatus(running=True, status=status_str.decode("utf-8"))
-
-
-def ensure_daemon_running(address: str) -> None:
+def ensure_daemon_running(
+    address: str, port: int = PORT, advertised_port: typing.Optional[int] = None
+) -> DaemonChange:
     """Run the tmate-ssh-server workload from the charm's current service unit.
 
     A running workload whose unit is unchanged is kept. Otherwise the unit is installed and the
     workload is (re)started, replacing every container running a tmate-ssh-server image.
 
     Args:
-        address: The IP address to bind to.
+        address: The host advertised to tmate clients in session connection strings.
+        port: The port tmate-ssh-server listens on.
+        advertised_port: The port advertised to tmate clients in session connection strings,
+            defaults to the listen port.
+
+    Returns:
+        The change applied to the workload.
 
     Raises:
         DaemonError: if there was an error starting the tmate-ssh-server docker process.
@@ -262,18 +291,21 @@ def ensure_daemon_running(address: str) -> None:
         NAME=container_name,
         WORKDIR=WORK_DIR,
         KEYS_DIR=KEYS_DIR,
-        PORT=PORT,
+        PORT=port,
         ADDRESS=address,
+        ADVERTISED_PORT=port if advertised_port is None else advertised_port,
         IMAGE=IMAGE,
     )
+    if installed_content is None:
+        change = DaemonChange.STARTED
+    elif service_content != installed_content:
+        change = DaemonChange.RECONFIGURED
     # A crash or a failed earlier restart can leave an unchanged unit without a workload.
-    if (
-        service_content == installed_content
-        and check_docker_container(container_name)
-        and systemd.service_running(TMATE_SERVICE_NAME)
-    ):
+    elif check_docker_container(container_name) and systemd.service_running(TMATE_SERVICE_NAME):
         logger.info("tmate-ssh-server unit unchanged, keeping the running workload.")
-        return
+        return DaemonChange.NONE
+    else:
+        change = DaemonChange.RECOVERED
     _pull_image_and_remove_containers()
     TMATE_SSH_SERVER_SERVICE_PATH.write_text(service_content, encoding="utf-8")
     try:
@@ -286,6 +318,7 @@ def ensure_daemon_running(address: str) -> None:
         raise DaemonError("Failed to start tmate-ssh-server daemon.") from exc
     except TimeoutError as exc:
         raise DaemonError("Timed out waiting for tmate service to start.") from exc
+    return change
 
 
 def _pull_image_and_remove_containers() -> None:
@@ -383,11 +416,12 @@ def get_fingerprints() -> Fingerprints:
     return Fingerprints(rsa=f"SHA256:{rsa_fingerprint}", ed25519=f"SHA256:{ed25519_fingerprint}")
 
 
-def generate_tmate_conf(host: str) -> str:
+def generate_tmate_conf(host: str, port: int = PORT) -> str:
     """Generate the .tmate.conf values from generated keys.
 
     Args:
-        host: The host IP address.
+        host: The host address tmate clients connect to.
+        port: The port tmate clients connect to.
 
     Raises:
         FingerprintError: if there was an error generating fingerprints from public keys.
@@ -402,7 +436,7 @@ def generate_tmate_conf(host: str) -> str:
 
     return textwrap.dedent(f"""
         set -g tmate-server-host {host}
-        set -g tmate-server-port {PORT}
+        set -g tmate-server-port {port}
         set -g tmate-server-rsa-fingerprint {fingerprints.rsa}
         set -g tmate-server-ed25519-fingerprint {fingerprints.ed25519}
         """)

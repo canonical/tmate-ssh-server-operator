@@ -2,6 +2,13 @@
 
 This changelog documents user-relevant changes to the tmate SSH server charm.
 
+## 2026-12-15
+
+### Added
+
+- Add the `haproxy-route-tcp` integration to expose the tmate SSH server through the HAProxy charm. The proxied endpoint is advertised in tmate session connection strings, the `debug-ssh` integration data and the `get-server-config` action output.
+- Add the `port` configuration to set the port the tmate SSH server listens on, and the `host` configuration to override the host advertised to tmate clients, for example when the server is reached through NAT.
+
 ## 2026-10-14
 
 ### Added

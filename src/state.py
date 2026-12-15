@@ -7,6 +7,7 @@ import dataclasses
 import ipaddress
 import logging
 import os
+import re
 import typing
 
 import ops
@@ -15,6 +16,11 @@ from pydantic import BaseModel, HttpUrl, ValidationError
 logger = logging.getLogger(__name__)
 
 DEBUG_SSH_INTEGRATION_NAME = "debug-ssh"
+HAPROXY_ROUTE_TCP_INTEGRATION_NAME = "haproxy-route-tcp"
+
+TMATE_PORT = 10022
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 class CharmStateBaseError(Exception):
@@ -33,20 +39,29 @@ class InvalidCharmStateError(CharmStateBaseError):
         self.reason = reason
 
 
-class CharmConfigInvalidError(CharmStateBaseError):
-    """Exception raised when a charm configuration is found to be invalid.
+class StatusError(CharmStateBaseError):
+    """Base error aborting the reconcile loop with a unit status.
 
     Attributes:
-        msg: Explanation of the error.
+        msg: The unit status message.
     """
 
     def __init__(self, msg: str):
-        """Initialize a new instance of the CharmConfigInvalidError exception.
+        """Initialize the error.
 
         Args:
-            msg: Explanation of the error.
+            msg: The unit status message.
         """
+        super().__init__(msg)
         self.msg = msg
+
+
+class BlockedError(StatusError):
+    """Error requiring operator action, converted into a blocked status."""
+
+
+class WaitingError(StatusError):
+    """Error expected to resolve on its own, converted into a waiting status."""
 
 
 class ProxyConfig(BaseModel):
@@ -80,6 +95,92 @@ class ProxyConfig(BaseModel):
         )
 
 
+def _is_valid_host(host: str) -> bool:
+    """Check whether the host is an IP address or an RFC 1123 hostname.
+
+    Args:
+        host: The host to validate.
+
+    Returns:
+        True if the host is valid.
+    """
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    return len(host) <= 253 and all(_HOSTNAME_LABEL_RE.match(label) for label in host.split("."))
+
+
+@dataclasses.dataclass(frozen=True)
+class CharmConfig:
+    """The tmate-ssh-server charm configuration.
+
+    Attributes:
+        host: The host advertised to tmate clients, overriding any discovered address.
+        port: The port tmate-ssh-server listens on.
+    """
+
+    host: typing.Optional[str] = None
+    port: int = TMATE_PORT
+
+    @classmethod
+    def from_charm(cls, charm: ops.CharmBase) -> "CharmConfig":
+        """Initialize the configuration from charm.
+
+        Args:
+            charm: The charm root TmateSSHServer charm.
+
+        Returns:
+            The tmate-ssh-server charm configuration.
+
+        Raises:
+            BlockedError: if a configuration value is invalid.
+        """
+        host = str(charm.config.get("host") or "").strip() or None
+        if host is not None and not _is_valid_host(host):
+            raise BlockedError(f"Invalid host configuration {host!r}.")
+        port = charm.config.get("port", TMATE_PORT)
+        if not isinstance(port, int) or isinstance(port, bool) or not 0 < port <= 65535:
+            raise BlockedError(f"Invalid port configuration {port!r}.")
+        return cls(host=host, port=port)
+
+
+@dataclasses.dataclass(frozen=True)
+class Endpoint:
+    """An address that tmate clients use to reach the tmate-ssh-server.
+
+    Attributes:
+        host: The hostname or IP address.
+        port: The TCP port.
+    """
+
+    host: str
+    port: int
+
+    @classmethod
+    def from_proxied_endpoints(
+        cls, proxied_endpoints: typing.Sequence[str]
+    ) -> typing.Optional["Endpoint"]:
+        """Select the endpoint to advertise from the haproxy-route-tcp proxied endpoints.
+
+        Args:
+            proxied_endpoints: The "<host>:<port>" endpoints published by the haproxy charm.
+
+        Returns:
+            The endpoint to advertise, None if no valid endpoint is available.
+        """
+        endpoints = []
+        for proxied_endpoint in proxied_endpoints:
+            host, _, port = proxied_endpoint.rpartition(":")
+            host = host.removeprefix("[").removesuffix("]")
+            if not host or not port.isdigit() or not 0 < int(port) <= 65535:
+                logger.warning("Ignoring invalid proxied endpoint %s.", proxied_endpoint)
+                continue
+            endpoints.append(cls(host=host, port=int(port)))
+        return min(endpoints, key=lambda endpoint: (endpoint.host, endpoint.port), default=None)
+
+
 @dataclasses.dataclass(frozen=True)
 class State:
     """The tmate-ssh-server operator charm state.
@@ -87,34 +188,63 @@ class State:
     Attributes:
         ip_addr: The host IP address of the given tmate-ssh-server unit.
         proxy_config: The proxy configuration to apply to services used by tmate.
+        config: The charm configuration.
+        ingress_endpoint: The endpoint exposed by the haproxy-route-tcp integration, if any.
+        advertised_endpoint: The endpoint tmate clients should connect to.
     """
 
-    ip_addr: typing.Optional[typing.Union[ipaddress.IPv4Address, ipaddress.IPv6Address, str]]
+    ip_addr: typing.Union[ipaddress.IPv4Address, ipaddress.IPv6Address, str]
     proxy_config: typing.Optional[ProxyConfig]
+    config: CharmConfig = CharmConfig()
+    ingress_endpoint: typing.Optional[Endpoint] = None
+
+    @property
+    def advertised_endpoint(self) -> Endpoint:
+        """The endpoint tmate clients should connect to.
+
+        Returns:
+            The ingress endpoint if available, otherwise the unit address and the listen port.
+            The configured host, if any, replaces the host of either.
+        """
+        if self.ingress_endpoint:
+            host, port = self.ingress_endpoint.host, self.ingress_endpoint.port
+        else:
+            host, port = str(self.ip_addr), self.config.port
+        return Endpoint(host=self.config.host or host, port=port)
 
     @classmethod
-    def from_charm(cls, charm: ops.CharmBase) -> "State":
-        """Initialize the state from charm.
+    def from_charm(cls, charm: ops.CharmBase, proxied_endpoints: typing.Sequence[str]) -> "State":
+        """Gather the charm inputs: configuration, integrations, units and network.
 
         Args:
             charm: The charm root TmateSSHServer charm.
+            proxied_endpoints: The endpoints published over the haproxy-route-tcp integration.
 
         Returns:
             The current state of tmate-ssh-server charm.
 
         Raises:
             InvalidCharmStateError: if the network bind address was not of IPv4/IPv6.
-            CharmConfigInvalidError: if there was something wrong with charm configuration values.
+            BlockedError: if the charm configuration or deployment is invalid.
+            WaitingError: if the unit has no address yet.
         """
+        config = CharmConfig.from_charm(charm)
         try:
             proxy_config = ProxyConfig.from_env()
         except ValidationError as exc:
             logger.error("Invalid juju model proxy configuration, %s", exc)
-            raise CharmConfigInvalidError("Invalid model proxy configuration.") from exc
+            raise BlockedError("Invalid model proxy configuration.") from exc
+
+        if charm.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME) and (
+            charm.app.planned_units() > 1
+        ):
+            raise BlockedError(
+                f"{HAPROXY_ROUTE_TCP_INTEGRATION_NAME} integration requires a single unit."
+            )
 
         binding = charm.model.get_binding("juju-info")
-        if not binding:
-            return cls(ip_addr=None, proxy_config=proxy_config)
+        if not binding or not binding.network.bind_address:
+            raise WaitingError("Waiting for unit address.")
         # If unable to get a casted IPvX address, it is not useful.
         # https://github.com/canonical/operator/blob/8a08e8e1b389fce4e7b54663863c4b2d06e72224/ops/model.py#L939-L947
         if isinstance(binding.network.bind_address, str):
@@ -123,5 +253,8 @@ class State:
             )
 
         return cls(
-            ip_addr=binding.network.bind_address if binding else None, proxy_config=proxy_config
+            ip_addr=binding.network.bind_address,
+            proxy_config=proxy_config,
+            config=config,
+            ingress_endpoint=Endpoint.from_proxied_endpoints(proxied_endpoints),
         )

@@ -3,8 +3,6 @@
 
 """tmate-ssh-server charm tmate module unit tests."""
 
-# subprocess is used by tmate module. Security implications have been considered.
-import subprocess  # nosec
 import textwrap
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -27,6 +25,7 @@ def test_install_dependencies_proxy_config(monkeypatch: pytest.MonkeyPatch):
     act: when install_dependencies is called.
     assert: docker daemon configuration is written.
     """
+    monkeypatch.setattr(tmate, "_is_package_installed", MagicMock(return_value=False))
     monkeypatch.setattr(tmate.apt, "update", MagicMock(spec=apt.update))
     monkeypatch.setattr(tmate.apt, "add_package", MagicMock(spec=apt.add_package))
     monkeypatch.setattr(tmate.passwd, "add_group", MagicMock(spec=tmate.passwd.add_group))
@@ -66,6 +65,7 @@ def test__setup_docker_error(exception: type[Exception], monkeypatch: pytest.Mon
     act: when _setup_docker is called.
     assert: DependencyInstallError is raised.
     """
+    monkeypatch.setattr(tmate, "_is_package_installed", MagicMock(return_value=False))
     monkeypatch.setattr(tmate.apt, "update", MagicMock(spec=apt.update))
     monkeypatch.setattr(
         tmate.apt, "add_package", MagicMock(spec=apt.add_package, side_effect=[exception])
@@ -90,6 +90,7 @@ def test_install_dependencies_apt_error(
     act: when install_dependencies is called.
     assert: DependencyInstallError is raised.
     """
+    monkeypatch.setattr(tmate, "_is_package_installed", MagicMock(return_value=False))
     monkeypatch.setattr(tmate.apt, "update", MagicMock(spec=apt.update))
     monkeypatch.setattr(
         tmate.apt, "add_package", MagicMock(spec=apt.add_package, side_effect=[exception])
@@ -173,52 +174,6 @@ def test__wait_for(monkeypatch: pytest.MonkeyPatch, timeout: int, interval: int)
     mock_func = MagicMock(return_value=True)
 
     tmate._wait_for(mock_func, timeout=timeout, check_interval=interval)
-
-
-def test_status(monkeypatch: pytest.MonkeyPatch):
-    """
-    arrange: given a monkeypatched subprocess call which returns zero exit code.
-    act: when is_running is called.
-    assert: the output of the systemd call is returned.
-    """
-    subprocess_mock = MagicMock(spec=tmate.subprocess.check_output, return_value=b"active")
-    monkeypatch.setattr(tmate.subprocess, "check_output", subprocess_mock)
-
-    assert tmate.status() == tmate.DaemonStatus(running=True, status="active")
-
-
-def test_status_not_running(monkeypatch: pytest.MonkeyPatch):
-    """
-    arrange: given a monkeypatched subprocess call which returns unit not running exit code.
-    act: when is_running is called.
-    assert: the output of the systemd call is returned.
-    """
-    subprocess_mock = MagicMock(
-        spec=tmate.subprocess.check_output,
-        side_effect=subprocess.CalledProcessError(
-            tmate.SYSTEMD_UNIT_NOT_RUNNING_CODE, "test", output=b"inactive"
-        ),
-    )
-    monkeypatch.setattr(tmate.subprocess, "check_output", subprocess_mock)
-
-    assert tmate.status() == tmate.DaemonStatus(running=False, status="inactive")
-
-
-def test_status_error(monkeypatch: pytest.MonkeyPatch):
-    """
-    arrange: given a monkeypatched subprocess call that raises an error.
-        This error does not indicate that the service is not running.
-    act: when status is called.
-    assert: DaemonError is raised in both cases
-    """
-    subprocess_mock = MagicMock(
-        spec=tmate.subprocess.check_output, side_effect=subprocess.CalledProcessError(1, "test")
-    )
-    monkeypatch.setattr(tmate.subprocess, "check_output", subprocess_mock)
-
-    with pytest.raises(tmate.DaemonError) as exc:
-        tmate.status()
-    assert "Failed to check tmate-ssh-server status." in str(exc.value)
 
 
 def test_ensure_daemon_running_daemon_reload_error(
@@ -513,6 +468,16 @@ def test_generate_tmate_conf(fingerprints: tmate.Fingerprints):
         """) == tmate.generate_tmate_conf(host)
 
 
+@pytest.mark.usefixtures("patch_get_fingerprints")
+def test_generate_tmate_conf_custom_port():
+    """
+    arrange: given a monkeypatched get_fingerprints that returns mock fingerprint data.
+    act: when generate_tmate_conf is called with a port.
+    assert: the tmate.conf file contents use the given port.
+    """
+    assert "set -g tmate-server-port 2222\n" in tmate.generate_tmate_conf("host", port=2222)
+
+
 def test_remove_stopped_containers_error(monkeypatch: pytest.MonkeyPatch):
     """
     arrange: given a monkeypatched subprocess call that raises CalledProcessError.
@@ -604,8 +569,11 @@ def test_ensure_daemon_running_installs_unit(
     monkeypatch.setattr(tmate, "TMATE_SSH_SERVER_SERVICE_PATH", unit_path)
     calls_mock = _mock_workload_calls(monkeypatch, image_cached=False, containers=containers)
 
-    tmate.ensure_daemon_running(address="10.0.0.10")
+    change = tmate.ensure_daemon_running(address="10.0.0.10")
 
+    assert change == (
+        tmate.DaemonChange.STARTED if installed_unit is None else tmate.DaemonChange.RECONFIGURED
+    )
     assert "docker run --rm --name" in unit_path.read_text()
     assert tmate.IMAGE in unit_path.read_text()
     assert ("--name legacy0001 " in unit_path.read_text()) == (installed_unit is not None)
@@ -624,6 +592,46 @@ def test_ensure_daemon_running_installs_unit(
         "service_restart",
     ]
     calls_mock.service_restart.assert_called_once_with(tmate.TMATE_SERVICE_NAME)
+
+
+@pytest.mark.parametrize(
+    "port, advertised_port, expected_args",
+    [
+        pytest.param(
+            tmate.PORT, None, f"-A -h 10.0.0.10 -p {tmate.PORT} -k /keys", id="default port"
+        ),
+        pytest.param(
+            tmate.PORT,
+            2222,
+            f"-A -h 10.0.0.10 -p {tmate.PORT} -q 2222 -k /keys",
+            id="advertised port",
+        ),
+        pytest.param(2222, None, "-A -h 10.0.0.10 -p 2222 -k /keys", id="listen port"),
+        pytest.param(2222, 2222, "-A -h 10.0.0.10 -p 2222 -k /keys", id="same ports"),
+        pytest.param(
+            2222, tmate.PORT, f"-A -h 10.0.0.10 -p 2222 -q {tmate.PORT} -k /keys", id="both"
+        ),
+    ],
+)
+def test_ensure_daemon_running_advertised_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    port: int,
+    advertised_port: int | None,
+    expected_args: str,
+):
+    """
+    arrange: given no installed service unit.
+    act: when the daemon is ensured to be running with a listen and an advertised port.
+    assert: the advertised port is only passed when it differs from the listen port.
+    """
+    unit_path = tmp_path / "tmate-ssh-server.service"
+    monkeypatch.setattr(tmate, "TMATE_SSH_SERVER_SERVICE_PATH", unit_path)
+    _mock_workload_calls(monkeypatch, image_cached=True)
+
+    tmate.ensure_daemon_running(address="10.0.0.10", port=port, advertised_port=advertised_port)
+
+    assert expected_args in unit_path.read_text()
 
 
 @pytest.mark.parametrize(
@@ -652,9 +660,10 @@ def test_ensure_daemon_running_restarts_only_on_change(
     installed_unit = unit_path.read_text()
     calls_mock.reset_mock()
 
-    tmate.ensure_daemon_running(address=address)
+    change = tmate.ensure_daemon_running(address=address)
 
     if expect_restart:
+        assert change == tmate.DaemonChange.RECONFIGURED
         assert unit_path.read_text() != installed_unit
         assert [call[0] for call in calls_mock.mock_calls] == [
             "run",
@@ -665,6 +674,7 @@ def test_ensure_daemon_running_restarts_only_on_change(
             "service_restart",
         ]
     else:
+        assert change == tmate.DaemonChange.NONE
         assert unit_path.read_text() == installed_unit
         assert not calls_mock.mock_calls
 
@@ -703,8 +713,9 @@ def test_ensure_daemon_running_recovers_unchanged_unit(
     monkeypatch.setattr(tmate, "check_docker_container", MagicMock(return_value=container_running))
     monkeypatch.setattr(tmate.systemd, "service_running", MagicMock(return_value=service_running))
 
-    tmate.ensure_daemon_running(address="10.0.0.10")
+    change = tmate.ensure_daemon_running(address="10.0.0.10")
 
+    assert change == tmate.DaemonChange.RECOVERED
     assert unit_path.read_text() == installed_unit
     assert [call[0] for call in calls_mock.mock_calls] == [
         "run",
@@ -757,3 +768,85 @@ def test_ensure_daemon_running_replace_error(
         tmate.ensure_daemon_running(address="10.0.0.10")
 
     assert (unit_path.read_text() == LEGACY_UNIT) == (failing_step != "restart")
+
+
+@pytest.mark.parametrize(
+    "side_effect, expected",
+    [
+        pytest.param(None, True, id="installed"),
+        pytest.param(apt.PackageNotFoundError, False, id="not installed"),
+    ],
+)
+def test__is_package_installed(
+    monkeypatch: pytest.MonkeyPatch, side_effect: type[Exception] | None, expected: bool
+):
+    """
+    arrange: given an apt package that is installed or not.
+    act: when _is_package_installed is called.
+    assert: whether the package is installed is returned.
+    """
+    monkeypatch.setattr(
+        tmate.apt.DebianPackage,
+        "from_installed_package",
+        MagicMock(side_effect=side_effect),
+    )
+
+    assert tmate._is_package_installed("docker.io") is expected
+
+
+def test_install_dependencies_installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """
+    arrange: given installed apt packages and an up-to-date docker daemon configuration.
+    act: when install_dependencies is called.
+    assert: no apt package is installed and the docker daemon configuration is not rewritten.
+    """
+    monkeypatch.setattr(tmate, "_is_package_installed", MagicMock(return_value=True))
+    add_package_mock = MagicMock(spec=apt.add_package)
+    monkeypatch.setattr(tmate.apt, "add_package", add_package_mock)
+    monkeypatch.setattr(tmate.passwd, "add_group", MagicMock(spec=tmate.passwd.add_group))
+    monkeypatch.setattr(
+        tmate.passwd, "add_user_to_group", MagicMock(spec=tmate.passwd.add_user_to_group)
+    )
+    monkeypatch.setattr(tmate, "DOCKER_DAEMON_CONFIG_PATH", config_path := tmp_path / "d.json")
+    proxy_config = ProxyConfigFactory()
+    tmate.install_dependencies(proxy_config=proxy_config)  # type: ignore
+    config_mtime = config_path.stat().st_mtime_ns
+
+    tmate.install_dependencies(proxy_config=proxy_config)  # type: ignore
+
+    add_package_mock.assert_not_called()
+    assert config_path.stat().st_mtime_ns == config_mtime
+
+
+def test_ensure_keys_existing(monkeypatch: pytest.MonkeyPatch, fingerprints: tmate.Fingerprints):
+    """
+    arrange: given existing SSH host keys.
+    act: when ensure_keys is called.
+    assert: the keys are not generated again and their fingerprints are returned.
+    """
+    monkeypatch.setattr(tmate, "get_fingerprints", MagicMock(return_value=fingerprints))
+    install_keys_mock = MagicMock(spec=tmate.install_keys)
+    monkeypatch.setattr(tmate, "install_keys", install_keys_mock)
+
+    assert tmate.ensure_keys("10.0.0.10") == fingerprints
+
+    install_keys_mock.assert_not_called()
+
+
+def test_ensure_keys_missing(monkeypatch: pytest.MonkeyPatch, fingerprints: tmate.Fingerprints):
+    """
+    arrange: given missing SSH host keys.
+    act: when ensure_keys is called.
+    assert: the keys are generated and their fingerprints are returned.
+    """
+    monkeypatch.setattr(
+        tmate,
+        "get_fingerprints",
+        MagicMock(side_effect=[tmate.IncompleteInitError, fingerprints]),
+    )
+    install_keys_mock = MagicMock(spec=tmate.install_keys)
+    monkeypatch.setattr(tmate, "install_keys", install_keys_mock)
+
+    assert tmate.ensure_keys("10.0.0.10") == fingerprints
+
+    install_keys_mock.assert_called_once_with(host_ip="10.0.0.10")
