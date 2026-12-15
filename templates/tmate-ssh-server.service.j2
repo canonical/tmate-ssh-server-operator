@@ -11,7 +11,7 @@ ExecStart=docker run --rm --name {{ NAME }} --user root \
     --net=host --cap-add SYS_ADMIN -v {{ KEYS_DIR }}:/keys \
     --entrypoint=/srv/tmate-ssh-server/tmate-ssh-server \
     --env SSH_KEYS_PATH=/keys {{ IMAGE }} \
-    -A -h {{ ADDRESS }} -p {{ PORT }} -k /keys
+    -A -h {{ ADDRESS }} -p {{ PORT }}{% if ADVERTISED_PORT != PORT %} -q {{ ADVERTISED_PORT }}{% endif %} -k /keys
 
 [Install]
 WantedBy=multi-user.target

@@ -19,5 +19,11 @@ output "provides" {
 
 output "requires" {
   description = "Map of the required integration endpoints."
-  value       = {}
+  value = {
+    haproxy_route_tcp = {
+      kind     = "endpoint"
+      name     = juju_application.tmate_ssh_server.name
+      endpoint = "haproxy-route-tcp"
+    }
+  }
 }

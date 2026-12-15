@@ -9,12 +9,19 @@ import logging
 import typing
 
 import ops
+from charms.haproxy.v2.haproxy_route_tcp import HaproxyRouteTcpRequirer
 
 import actions
 import ssh_debug
 import tmate
 from security_log import owasp_log
-from state import State
+from state import (
+    DEBUG_SSH_INTEGRATION_NAME,
+    HAPROXY_ROUTE_TCP_INTEGRATION_NAME,
+    BlockedError,
+    State,
+    WaitingError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,121 +36,107 @@ class TmateSSHServerOperatorCharm(ops.CharmBase):
             args: Arguments to initialize the charm base.
         """
         super().__init__(*args)
-        self.state = State.from_charm(self)
-        self.actions = actions.Observer(self, self.state)
-        self.sshdebug = ssh_debug.Observer(self, self.state)
+        for event in (
+            self.on.install,
+            self.on.start,
+            self.on.upgrade_charm,
+            self.on.update_status,
+            self.on.config_changed,
+            self.on.leader_elected,
+            self.on[DEBUG_SSH_INTEGRATION_NAME].relation_joined,
+            self.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_created,
+            self.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_changed,
+            self.on[HAPROXY_ROUTE_TCP_INTEGRATION_NAME].relation_broken,
+        ):
+            self.framework.observe(event, self._reconcile)
+        self.haproxy_route_tcp = HaproxyRouteTcpRequirer(self, HAPROXY_ROUTE_TCP_INTEGRATION_NAME)
+        self.actions = actions.Observer(self)
 
-        self.framework.observe(self.on.install, self._on_install)
-        self.framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
-        self.framework.observe(self.on.update_status, self._on_update_status)
+    def get_state(self) -> State:
+        """Gather the charm inputs.
 
-    def _on_install(self, event: ops.InstallEvent) -> None:
-        """Install and start tmate-ssh-server.
+        Returns:
+            The current charm state.
+        """
+        relation = self.model.get_relation(HAPROXY_ROUTE_TCP_INTEGRATION_NAME)
+        proxied_endpoints = []
+        if relation and relation.app and "endpoints" in relation.data[relation.app]:
+            proxied_endpoints = self.haproxy_route_tcp.get_proxied_endpoints()
+        return State.from_charm(self, proxied_endpoints)
+
+    def _reconcile(self, _: ops.EventBase) -> None:
+        """Run the reconcile loop and convert aborts into the unit status.
+
+        Errors the operator cannot fix by changing the configuration or the integrations, such
+        as failures to install packages or to start the workload, are raised so that the unit
+        goes into error status and Juju retries the hook.
+        """
+        try:
+            self._converge()
+        except BlockedError as exc:
+            logger.error("Reconcile blocked: %s", exc.msg)
+            self.unit.status = ops.BlockedStatus(exc.msg)
+        except WaitingError as exc:
+            logger.warning("Reconcile waiting: %s", exc.msg)
+            self.unit.status = ops.WaitingStatus(exc.msg)
+
+    def _converge(self) -> None:
+        """Gather the charm inputs and converge the unit to the desired state."""
+        state = self.get_state()
+        endpoint = state.advertised_endpoint
+        fingerprints = self._converge_workload(state)
+        self.unit.set_ports(state.config.port)
+        self.haproxy_route_tcp.provide_haproxy_route_tcp_requirements(
+            port=state.config.port,
+            backend_port=state.config.port,
+            enforce_tls=False,
+            tls_terminate=False,
+        )
+        ssh_debug.update_relation_data(self.model, endpoint=endpoint, fingerprints=fingerprints)
+        self.unit.status = ops.ActiveStatus()
+
+    def _converge_workload(self, state: State) -> tmate.Fingerprints:
+        """Install the dependencies and keys, then run the workload with the desired endpoint.
 
         Args:
-            event: The event emitted on install hook.
+            state: The charm state.
+
+        Returns:
+            The SSH host key fingerprints.
 
         Raises:
-            DependencyInstallError: if the dependencies required to start charm has failed.
+            DependencySetupError: if the dependencies required to start charm has failed.
             KeyInstallError: if the ssh-key installation and fingerprint generation failed.
             DaemonError: if the workload daemon was unable to start.
+            DockerError: if the stopped containers could not be removed.
         """
-        if not self.state.ip_addr:
-            logger.warning("Unit address not assigned.")
-            # Try again until unit is assigned an IP address.
-            event.defer()
-            return
-
         try:
-            self.unit.status = ops.MaintenanceStatus("Installing packages.")
-            tmate.install_dependencies(self.state.proxy_config)
-        except tmate.DependencySetupError as exc:
-            logger.error("Failed to install docker package, %s.", exc)
+            tmate.install_dependencies(state.proxy_config)
+            fingerprints = tmate.ensure_keys(host_ip=state.ip_addr)
+            change = tmate.ensure_daemon_running(
+                address=state.advertised_endpoint.host,
+                port=state.config.port,
+                advertised_port=state.advertised_endpoint.port,
+            )
+        except (tmate.DependencySetupError, tmate.KeyInstallError, tmate.DaemonError):
+            logger.exception("Failed to set up the tmate-ssh-server workload.")
             raise
-
-        try:
-            self.unit.status = ops.MaintenanceStatus("Generating keys.")
-            tmate.install_keys(host_ip=self.state.ip_addr)
-        except tmate.KeyInstallError as exc:
-            logger.error("Failed to install/generate keys, %s.", exc)
-            raise
-
-        try:
-            self.unit.status = ops.MaintenanceStatus("Starting tmate-ssh-server daemon.")
-            tmate.ensure_daemon_running(address=str(self.state.ip_addr))
-        except tmate.DaemonError as exc:
-            logger.error("Failed to start tmate-ssh-server daemon, %s.", exc)
-            raise
-        owasp_log.sys_startup(
-            userid=self.unit.name,
-            description="tmate-ssh-server daemon started during charm installation",
-        )
-
-        try:
-            fingerprints = tmate.get_fingerprints()
-        except tmate.IncompleteInitError as exc:
-            logger.error("Something went wrong initializing keys, %s.", exc)
-            raise
-
-        self.unit.open_port("tcp", tmate.PORT)
-        self.sshdebug.update_relation_data(host=str(self.state.ip_addr), fingerprints=fingerprints)
-        self.unit.status = ops.ActiveStatus()
-
-    def _on_upgrade_charm(self, _: ops.UpgradeCharmEvent) -> None:
-        """Apply the refreshed image to the existing workload.
-
-        Raises:
-            DaemonError: if the workload cannot restart with the refreshed image.
-        """
-        # Juju reports no address before the machine's network is up; a still-deferred
-        # install then starts the daemon from the refreshed unit once it has one.
-        if not self.state.ip_addr:
-            logger.warning("Unit address not assigned. Stop further execution of the hook.")
-            return
-
-        self.unit.status = ops.MaintenanceStatus("Upgrading tmate-ssh-server daemon.")
-        try:
-            tmate.ensure_daemon_running(address=str(self.state.ip_addr))
-        except tmate.DaemonError:
-            logger.exception("Failed to upgrade tmate-ssh-server daemon.")
-            raise
-        self.unit.status = ops.ActiveStatus()
-
-    def _on_update_status(self, _: ops.UpdateStatusEvent) -> None:
-        """Check the health of the workload and restart if necessary.
-
-        Raises:
-            DaemonError: if there is an issue with the tmate-ssh-server daemon.
-        """
-        if not self.state.ip_addr:
-            logger.warning("Unit address not assigned. Stop further execution of the hook.")
-            return
-
-        if not (tmate_status := tmate.status()).running:
-            logger.error("tmate-ssh-server is not running:\n %s", tmate_status.status)
-
-            logger.info("Will restart tmate-ssh-server daemon.")
-            try:
-                tmate.ensure_daemon_running(address=str(self.state.ip_addr))
-            except tmate.DaemonError:
-                logger.exception("tmate-ssh-server daemon not active.")
-                raise
-
+        if change == tmate.DaemonChange.STARTED:
+            owasp_log.sys_startup(
+                userid=self.unit.name,
+                description="tmate-ssh-server daemon started during charm installation",
+            )
+        elif change == tmate.DaemonChange.RECOVERED:
             owasp_log.sys_restart(
                 userid=self.unit.name,
                 description="tmate-ssh-server daemon restarted after being found not running",
             )
-
-            logger.info("Removing stopped containers.")
             try:
                 tmate.remove_stopped_containers()
             except tmate.DockerError:
                 logger.exception("Failed to remove stopped containers.")
                 raise
-        else:
-            logger.debug("tmate-ssh-server is running:\n %s", tmate_status.status)
-
-        self.unit.status = ops.ActiveStatus()
+        return fingerprints
 
 
 if __name__ == "__main__":  # pragma: nocover

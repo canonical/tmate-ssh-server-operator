@@ -1,0 +1,17 @@
+# Copyright 2025 Canonical Ltd.
+# See LICENSE file for licensing details.
+
+options:
+  advertised-host:
+    type: string
+    default: ""
+    description: >-
+      Hostname or IP address advertised to tmate clients, overriding the unit IP address
+      and the address provided by the haproxy-route-tcp integration. Use this when tmate is
+      reached through NAT or another address that the charm cannot discover.
+  port:
+    type: int
+    default: 10022
+    description: >-
+      TCP port the tmate-ssh-server listens on. Also requested as the frontend port over
+      the haproxy-route-tcp integration.

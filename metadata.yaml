@@ -33,3 +33,9 @@ tags:
 provides:
   debug-ssh:
     interface: debug-ssh
+
+requires:
+  haproxy-route-tcp:
+    interface: haproxy-route-tcp
+    limit: 1
+    optional: true
